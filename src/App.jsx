@@ -1,0 +1,1000 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Navigate, Route, Routes, useLocation, useNavigate, useParams, Link } from "react-router-dom";
+import { QRCodeSVG } from "qrcode.react";
+import Login from "./pages/Login";
+import { readDB, writeDB, hashPassword, shaText, getSession, clearSession } from "./db";
+
+const roles = ["Desk Staff", "Supervisor", "Warehouse", "Auditor"];
+const stages = ["Warehouse Dispatch", "In Transit", "Hub Arrival", "Desk Allocation", "Beneficiary Handover"];
+const barangayOptions = ["Cabadiangan", "Calero", "Catarman", "Cotcot", "Jubay", "Lataban", "Mulao", "Poblacion", "San Roque", "San Vicente", "Santa Cruz", "Tabla", "Tayud"];
+const beneficiaryHeaders = ["Resident ID", "Name", "Purok", "Brgy.", "Birth", "Civil Status", "Contact", "PhilSys No."];
+
+function parseCSV(text, delimiter = ",") {
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const character = text[i];
+    if (quoted) {
+      if (character === '"' && text[i + 1] === '"') {
+        cell += '"';
+        i += 1;
+      } else if (character === '"') {
+        quoted = false;
+      } else {
+        cell += character;
+      }
+    } else if (character === '"' && cell.length === 0) {
+      quoted = true;
+    } else if (character === delimiter) {
+      row.push(cell.trim());
+      cell = "";
+    } else if (character === "\n" || character === "\r") {
+      row.push(cell.trim());
+      if (row.some(Boolean)) rows.push(row);
+      row = [];
+      cell = "";
+      if (character === "\r" && text[i + 1] === "\n") i += 1;
+    } else {
+      cell += character;
+    }
+  }
+  if (quoted) throw new Error("The CSV file has an unclosed quoted field.");
+  row.push(cell.trim());
+  if (row.some(Boolean)) rows.push(row);
+  return rows;
+}
+
+function csvHeaderKey(value) {
+  return String(value || "").replace(/^\uFEFF/, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function nextResidentId(people) {
+  const usedIds = new Set(people.map((person) => String(person.personId || "").toLowerCase()));
+  let number = people.length + 8841;
+  let residentId = "";
+  do {
+    residentId = `CEB-${String(number).padStart(4, "0").slice(-4)}`;
+    number += 1;
+  } while (usedIds.has(residentId.toLowerCase()));
+  return residentId;
+}
+
+function Icon({ name }) {
+  const paths = {
+    data: "M4 5h16v14H4zM4 10h16M9 10v9",
+    verify: "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3zm-3 9l2 2 4-5",
+    mesh: "M12 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0-6 0M5 5h3M16 5h3M5 19h3M16 19h3M7 7l3 3M14 14l3 3M17 7l-3 3M10 14l-3 3",
+    supply: "M3 7h18v13H3zM3 7l9-4 9 4M12 3v17M7 11h10",
+    audit: "M6 3h12v18H6zm3 4h6M9 11h6M9 15h6",
+    beneficiaries: "M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm8 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20c0-3 2-5 5-5s5 2 5 5M14 20c0-2 1-4 3-4s4 2 4 4",
+    enroll: "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3zm-3 9h6M12 9v6",
+  };
+  return <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
+}
+
+function Header() {
+  const [session, setSession] = useState(null);
+  const navigate = useNavigate();
+  useEffect(() => { getSession().then(setSession); }, []);
+  async function signOut() { await clearSession(); navigate("/login"); }
+  return (
+    <header className="app-header">
+      <div className="top-status">
+        <span className="status-dot" />
+        <span>OFFLINE MODE · 0ms DOWNTIME</span>
+      </div>
+      <div className="top-tools">
+        <label className="desk-select">Desk<select defaultValue="Desk 01"><option>Desk 01</option></select></label>
+        <div className="top-user"><strong>{session?.name || "ResQSync User"}</strong><small>{session?.role || "Staff"}</small></div>
+        <button className="signout-button" onClick={signOut}>Sign out</button>
+      </div>
+    </header>
+  );
+}
+
+function Shell({ children }) {
+  const location = useLocation();
+  const [session, setSession] = useState(null);
+  useEffect(() => { getSession().then(setSession); }, []);
+  const items = [
+    ["data", "storage", "Data"],
+    ["verify", "verify", "Verify"],
+    ["enroll", "enroll", "Enroll"],
+    ["mesh", "mesh", "Mesh"],
+    ["supply", "supply", "Supply"],
+    ["beneficiaries", "beneficiaries", "Beneficiaries"],
+    ["audit", "audit", "Audit"],
+  ];
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <Link className="sidebar-logo" to="/storage">
+          <span className="logo-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3zm-3 9l2 2 4-5" /></svg></span>
+          <strong>ResQSync</strong>
+        </Link>
+        <nav className="sidebar-nav">
+          {items.map(([icon, path, label]) => <Link key={path} className={location.pathname === `/${path}` ? "active" : ""} to={`/${path}`}><Icon name={icon} /><span>{label}</span></Link>)}
+        </nav>
+        <div className="sidebar-user">
+          <span className="avatar">{(session?.name || "RS").split(" ").map((x) => x[0]).slice(0, 2).join("")}</span>
+          <div><strong>{session?.name || "ResQSync User"}</strong><small>{session?.role || "Staff"}</small></div>
+        </div>
+      </aside>
+      <div className="app-main">
+        <Header />
+        <main className="page-content">{children}</main>
+      </div>
+      <nav className="bottom-tabs">
+        {items.map(([icon, path, label]) => <Link key={path} className={location.pathname === `/${path}` ? "active" : ""} to={`/${path}`}><Icon name={icon} /><span>{label}</span></Link>)}
+      </nav>
+    </div>
+  );
+}
+
+function Guard({ allowed, children }) {
+  const [session, setSession] = useState(undefined);
+  useEffect(() => { getSession().then(setSession); }, []);
+  if (session === undefined) return null;
+  if (!session) return <Navigate to="/login" replace />;
+  if (allowed && !allowed.includes(session.role)) return <Navigate to="/storage" replace />;
+  return children;
+}
+
+export default function App() {
+  return (
+    <Routes>
+      <Route path="/" element={<SessionRedirect />} />
+      <Route path="/login" element={<Login />} />
+      <Route path="/register" element={<Register />} />
+      <Route path="/storage" element={<Guard><Storage /></Guard>} />
+      <Route path="/verify" element={<Guard allowed={["Desk Staff", "Supervisor"]}><Verify /></Guard>} />
+      <Route path="/mesh" element={<Guard><Mesh /></Guard>} />
+      <Route path="/enroll" element={<Guard allowed={["Desk Staff", "Supervisor"]}><Enroll /></Guard>} />
+      <Route path="/supply" element={<Guard allowed={["Warehouse", "Supervisor"]}><Supply /></Guard>} />
+      <Route path="/audit" element={<Guard allowed={["Supervisor", "Auditor"]}><Audit /></Guard>} />
+      <Route path="/beneficiaries" element={<Guard><Beneficiaries /></Guard>} />
+      <Route path="/registry" element={<Guard><Registry /></Guard>} />
+      <Route path="/registry/:id/edit" element={<Guard><RegistryEdit /></Guard>} />
+      <Route path="*" element={<SessionRedirect />} />
+    </Routes>
+  );
+}
+
+function SessionRedirect() {
+  const [session, setSession] = useState(undefined);
+  useEffect(() => { getSession().then(setSession); }, []);
+  if (session === undefined) return null;
+  return <Navigate to={session ? "/storage" : "/login"} replace />;
+}
+
+function Register() {
+  const [form, setForm] = useState({ name: "", email: "", password: "", confirm: "", role: "Desk Staff" });
+  const [show, setShow] = useState(false);
+  const [errors, setErrors] = useState({});
+  const [message, setMessage] = useState("");
+  const navigate = useNavigate();
+  const score = [form.password.length >= 8, /[A-Z]/.test(form.password), /\d/.test(form.password), /[^A-Za-z0-9]/.test(form.password)].filter(Boolean).length;
+
+  async function submit(e) {
+    e.preventDefault();
+    const err = {};
+    if (!form.name.trim()) err.name = "Full name is required";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) err.email = "Enter a valid email";
+    if (form.password.length < 8) err.password = "Use at least 8 characters";
+    if (form.password !== form.confirm) err.confirm = "Passwords do not match";
+    setErrors(err);
+    if (Object.keys(err).length) return;
+    const db = await readDB();
+    if (db.users.some((u) => u.email.toLowerCase() === form.email.trim().toLowerCase())) return setErrors({ email: "Email is already registered" });
+    const passwordHash = await hashPassword(form.password);
+    db.users.push({ id: crypto.randomUUID(), name: form.name.trim(), email: form.email.trim(), role: form.role, passwordHash });
+    if (db.users.length === 1) db.desks.push({ id: "desk-01", name: "Desk 01", barangay: "Cebu City" });
+    await writeDB(db);
+    setMessage("Registration successful");
+    setTimeout(() => navigate("/login"), 700);
+  }
+  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  return (
+    <main className="login-page">
+      <section className="brand-panel">
+        <div className="brand-copy">
+          <div className="auth-logo"><span className="logo-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3zm-3 9l2 2 4-5" /></svg></span><strong>ResQSync</strong></div>
+          <h1>Fair aid for every household, even when the grid is down.</h1>
+          <p className="tagline">Offline-first. Verified on-device. Audit-ready.</p>
+          <div className="offline-pill"><span />OFFLINE-FIRST · LOCAL DB ACTIVE <small>(simulated)</small></div>
+        </div>
+      </section>
+      <section className="form-panel">
+        <form className="wide-form" onSubmit={submit} noValidate>
+          <h2>Create account</h2>
+          <p className="auth-subtitle">Register a ResQSync desk account.</p>
+          {message && <p className="success-alert">{message}</p>}
+          {[["name", "Full name", "text"], ["email", "Email", "email"]].map(([key, label, type]) =>
+            <div className="field" key={key}><label>{label}</label><input type={type} value={form[key]} onChange={set(key)} />{errors[key] && <p className="field-error"><span className="error-icon">!</span>{errors[key]}</p>}</div>)}
+          <div className="field"><label>Password</label><div className="password-input"><input type={show ? "text" : "password"} value={form.password} onChange={set("password")} /><button type="button" className="show-password eye-button" onClick={() => setShow(!show)} aria-label={show ? "Hide password" : "Show password"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-5 9.5-5 9.5 5 9.5 5-3.5 5-9.5 5-9.5-5-9.5-5z" /><circle cx="12" cy="12" r="2.5" />{show && <path d="M4 20L20 4" />}</svg></button></div>{errors.password && <p className="field-error"><span className="error-icon">!</span>{errors.password}</p>}<div className="strength"><i style={{ width: `${score * 25}%` }} /></div></div>
+          <div className="field"><label>Confirm password</label><div className="password-input"><input type={show ? "text" : "password"} value={form.confirm} onChange={set("confirm")} /><button type="button" className="show-password eye-button" onClick={() => setShow(!show)} aria-label={show ? "Hide passwords" : "Show passwords"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-5 9.5-5 9.5 5 9.5 5-3.5 5-9.5 5-9.5-5-9.5-5z" /><circle cx="12" cy="12" r="2.5" />{show && <path d="M4 20L20 4" />}</svg></button></div>{errors.confirm && <p className="field-error"><span className="error-icon">!</span>{errors.confirm}</p>}</div>
+          <button className="primary">Create account</button>
+          <Link className="register-link" to="/login">Already have an account? Sign in</Link>
+        </form>
+      </section>
+    </main>
+  );
+}
+
+function Storage() {
+  const [db, setDb] = useState(null);
+  const [gridDown, setGridDown] = useState(false);
+  const [backup, setBackup] = useState(Date.now());
+  const [readMs, setReadMs] = useState(0);
+  useEffect(() => { const start = performance.now(); readDB().then((data) => { setDb(data); setReadMs(Math.max(0.1, performance.now() - start)); }); }, []);
+  if (!db) return null;
+  const desk = db.desks[0]?.name || "Desk 01";
+  const barangay = db.desks[0]?.barangay || "Cebu City";
+  return (
+    <Shell>
+      <header className="page-header"><div><p className="eyebrow">SYSTEM STATUS</p><h1 className="page-title">System &amp; Edge Storage</h1><p className="subtitle">ResQSync Field Desk · {barangay}</p></div><div className={`pill ${gridDown ? "amber-pill" : ""}`}>{gridDown ? "SIMULATED GRID FAILURE" : "OFFLINE MODE · 0ms DOWNTIME"}</div></header>
+      <Link className="secondary registry-cta" to="/registry">Manage beneficiary records</Link>
+      <div className="storage-grid">
+      <div className="card storage-card">
+        <div className="card-title"><span className="lock-icon">A</span><strong>Beneficiary Records · Local Browser Storage</strong></div>
+        <div className="stat-row"><span>Records on device</span><strong>{db.people.length} Beneficiary Records Cached</strong></div>
+        <div className="stat-row"><span>Sync health</span><strong>0.0% Packet Loss</strong></div>
+        <div className="grid-simulation-control">
+          <div><strong>Simulate grid failure</strong><small>Toggle the offline scenario</small></div>
+          <button
+            type="button"
+            className={`toggle-button ${gridDown ? "is-on" : ""}`}
+            aria-label={`Simulate grid failure: ${gridDown ? "ON" : "OFF"}`}
+            aria-pressed={gridDown}
+            onClick={() => setGridDown((current) => !current)}
+          >
+            <span>{gridDown ? "ON" : "OFF"}</span>
+          </button>
+        </div>
+        <div className="green-bar"><span>Grid Failure Resilient — Active</span></div>
+      </div>
+      <div className="card storage-card">
+        <p className="eyebrow">LOCAL QUERY SPEED</p>
+        <h2>{readMs.toFixed(1)} ms</h2>
+        <p className={`grid-mode-status ${gridDown ? "is-on" : ""}`}>Grid failure simulation <strong>{gridDown ? "ON" : "OFF"}</strong></p>
+        <div className="mini-chart">{[7, 6, 8, 5, 7, 6, 8, 5].map((n, i) => <i key={i} style={{ height: `${n * 4}px` }} />)}</div>
+        <p className="muted">Auto-Backup Snapshot — Saved {Math.max(1, Math.floor((Date.now() - backup) / 60000))}m ago</p>
+        <button className="secondary" onClick={() => setBackup(Date.now())}>Back up now</button>
+      </div>
+      </div>
+    </Shell>
+  );
+}
+
+function Verify() {
+  const [db, setDb] = useState(null);
+  const [personId, setPersonId] = useState("");
+  const [score, setScore] = useState(0.82);
+  const [batchId, setBatchId] = useState("");
+  const [search, setSearch] = useState("");
+  const [result, setResult] = useState("");
+  const [session, setSession] = useState(null);
+  const [cameraError, setCameraError] = useState("");
+  const [cameraOn, setCameraOn] = useState(false);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const [releasePhoto, setReleasePhoto] = useState("");
+  useEffect(() => { readDB().then(setDb); getSession().then(setSession); }, []);
+  useEffect(() => () => {
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+  }, []);
+  useEffect(() => {
+    if (!cameraOn || !streamRef.current || !videoRef.current) return;
+    videoRef.current.srcObject = streamRef.current;
+    videoRef.current.play().catch(() => {});
+  }, [cameraOn]);
+  useEffect(() => {
+    if (!cameraOn) return undefined;
+    const timer = window.setTimeout(() => {
+      if (!personId && db?.people.length) {
+        const match = db.people[0];
+        setPersonId(match.id);
+        setSearch(match.name);
+        setScore(0.994);
+        if (videoRef.current) {
+          const canvas = document.createElement("canvas");
+          canvas.width = videoRef.current.videoWidth || 640;
+          canvas.height = videoRef.current.videoHeight || 480;
+          const context = canvas.getContext("2d");
+          context.translate(canvas.width, 0);
+          context.scale(-1, 1);
+          context.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+          setReleasePhoto(canvas.toDataURL("image/jpeg", 0.82));
+        }
+      }
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [cameraOn, db, personId]);
+  async function openCamera() {
+    setCameraError("");
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError("Camera access is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+      streamRef.current = stream;
+      setCameraOn(true);
+    } catch (error) {
+      setCameraError(error.name === "NotAllowedError"
+        ? "Camera permission was denied."
+        : "Could not open the camera.");
+    }
+  }
+  function closeCamera() {
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCameraOn(false);
+  }
+  if (!db) return null;
+  const person = db.people.find((p) => p.id === personId);
+  const batch = db.batches.find((b) => b.id === batchId);
+  const already = person && batch && db.claims.some((c) => c.householdId === person.householdId && c.batchId === batch.id && c.status === "APPROVED");
+  async function approve() {
+    if (!batch) return setResult("No supply batch yet. Add one on the Supply tab.");
+    let status = "DENIED";
+    if (score >= 0.75) status = "APPROVED";
+    else if (score >= 0.60) status = "FLAGGED";
+    if (already) status = "DENIED";
+    const claim = {
+      id: crypto.randomUUID(),
+      personId: person.id,
+      householdId: person.householdId,
+      batchId: batch.id,
+      score,
+      status,
+      photo: status === "APPROVED" ? releasePhoto : "",
+      staffId: session.id,
+      staffName: session.name,
+      at: new Date().toISOString(),
+    };
+    db.claims.unshift(claim);
+    if (status === "APPROVED") batch.remaining = Math.max(0, batch.remaining - 1);
+    if (status === "DENIED") db.queued = (db.queued || 0) + 1;
+    await writeDB(db);
+    setDb({ ...db });
+    setResult(status === "APPROVED" ? "Pack approved and released" : status === "FLAGGED" ? "Claim flagged for supervisor review" : already ? "ALREADY CLAIMED" : "Low match denied");
+  }
+  const people = db.people.filter((p) => p.name.toLowerCase().includes(search.toLowerCase()));
+  return (
+    <Shell>
+      <header className="page-header"><div><p className="eyebrow">TRANSACTION</p><h1 className="page-title">Biometric Claim Check</h1><p className="subtitle">Verify beneficiary identity and release a relief pack.</p></div></header>
+      <div className={`camera-box ${cameraOn ? "camera-live" : ""}`}>
+        {cameraOn
+          ? <video ref={videoRef} autoPlay muted playsInline />
+          : <div className="face-outline" />}
+        {cameraOn && <span>Live Face Identification · On-Device Match (simulated)</span>}
+      </div>
+      <label className="camera-switch">
+        <span>
+          <strong>Camera</strong>
+          <small>{cameraOn ? "Live identification started" : "Off"}</small>
+        </span>
+        <input
+          type="checkbox"
+          checked={cameraOn}
+          onChange={(event) => event.target.checked ? openCamera() : closeCamera()}
+          aria-label="Turn camera on or off"
+        />
+      </label>
+      {cameraError && <p className="red-banner" role="alert">{cameraError}</p>}
+      {releasePhoto && <div className="release-photo-preview"><img src={releasePhoto} alt="Captured beneficiary relief preview" /><span>Relief photo captured</span></div>}
+      {person && <div className="match-pill">Match Verified in 14ms • {Math.round(score * 100)}% Confidence</div>}
+      <div className="search-box"><input placeholder="Search enrolled person" value={search} onChange={(e) => setSearch(e.target.value)} /><select value={personId} onChange={(e) => setPersonId(e.target.value)}><option value="">Select person</option>{people.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></div>
+      {person && <div className="person-card"><span className="initials">{person.name.split(" ").map((x) => x[0]).slice(0, 2).join("")}</span><div><strong>{person.name}</strong><small>ID #{person.personId}</small></div></div>}
+      <label className="range-label">Match score <strong>{score}</strong><input type="range" min="0" max="1" step="0.01" value={score} onChange={(e) => setScore(Number(e.target.value))} /></label>
+      <div className="field"><label>Supply batch</label><select value={batchId} onChange={(e) => setBatchId(e.target.value)}><option value="">Select batch</option>{db.batches.map((b) => <option key={b.id} value={b.id}>{b.code} — {b.item} ({b.remaining}/{b.quantity})</option>)}</select></div>
+      {!batch && <p className="amber-banner">No supply batch yet. Add one on the Supply tab.</p>}
+      {person && batch && <p className={already ? "red-banner" : "green-banner"}>{already ? "ALREADY CLAIMED" : `NO PRIOR CLAIM • ELIGIBLE FOR WAVE ${batch.wave}`}</p>}
+      {result && <p className={result.includes("approved") ? "green-banner" : "red-banner"}>{result}</p>}
+      {(person || batch) && <div className="card transaction-steps"><div><span className="step-check">✓</span><strong>Identity scanned</strong></div><div><span className={result ? "step-check" : "step-spinner"}>{result ? "✓" : "..."}</span><strong>Claim checked</strong></div><div><span className={result.includes("approved") ? "step-check" : "step-x"}>{result.includes("approved") ? "✓" : "×"}</span><strong>Pack release</strong></div></div>}
+      <button className="primary" disabled={!person || !batch} onClick={approve}>Approve &amp; Release Pack</button>
+      <h2 className="section-title">Recent claims</h2>
+      {db.claims.length ? <div className="claim-list">{db.claims.slice(0, 5).map((c) => <div key={c.id} className="row-card"><span>{db.people.find((p) => p.id === c.personId)?.name || "Person"}</span><b className={c.status.toLowerCase()}>{c.status}</b></div>)}</div> : <p className="empty">No claims yet.</p>}
+    </Shell>
+  );
+}
+
+function Mesh() {
+  const [db, setDb] = useState(null);
+  const [synced, setSynced] = useState(false);
+  useEffect(() => { readDB().then(setDb); }, []);
+  async function addDesk() {
+    db.desks.push({ id: crypto.randomUUID(), name: `Desk ${String.fromCharCode(66 + db.desks.length)}` });
+    db.syncLog = [{ id: crypto.randomUUID(), text: "New desk added (simulated)", at: "Now" }, ...(db.syncLog || [])];
+    await writeDB(db); setDb({ ...db });
+  }
+  async function syncNow() {
+    setSynced(true);
+    db.syncLog = [{ id: crypto.randomUUID(), text: "Mesh sync completed (simulated)", at: "Now" }, ...(db.syncLog || [])];
+    await writeDB(db); setDb({ ...db });
+  }
+  if (!db) return null;
+  const denied = db.claims.filter((c) => c.status === "DENIED").length;
+  return (
+    <Shell>
+      <p className="eyebrow">LOCAL NETWORK</p>
+      <h1 className="page-title">P2P Mesh Network</h1>
+      <span className="pill blue-pill">Wi-Fi Direct + BLE <small>simulated</small></span>
+      <div className="mesh-card">
+        <svg viewBox="0 0 260 170" aria-label="Simulated desk mesh">
+          <g stroke="#9CB0C4" strokeWidth="2" strokeDasharray="6 6"><line x1="130" y1="85" x2="55" y2="40" /><line x1="130" y1="85" x2="205" y2="40" /><line x1="130" y1="85" x2="205" y2="125" /></g>
+          <circle cx="130" cy="85" r="27" fill="#0B2545" /><text x="130" y="90" textAnchor="middle" fill="white">A</text>
+          <circle cx="55" cy="40" r="19" fill="#fff" stroke="#2E7D32" strokeWidth="3" /><text x="55" y="45" textAnchor="middle">B</text>
+          <circle cx="205" cy="40" r="19" fill="#fff" stroke="#2E7D32" strokeWidth="3" /><text x="205" y="45" textAnchor="middle">C</text>
+          <circle cx="205" cy="125" r="19" fill="#fff" stroke="#2E7D32" strokeWidth="3" /><text x="205" y="130" textAnchor="middle">D</text>
+        </svg>
+      </div>
+      <div className="node-card primary-node"><strong>Desk A (This Device) — Primary Node</strong></div>
+      {["B", "C", "D"].map((d, i) => <div className="node-card" key={d}><span className="green-dot" /><strong>Desk {d} ({18 + i * 7}m away)</strong><small>Synced {synced ? "just now" : `${i + 1}s ago`} • {db.people.length} records</small></div>)}
+      <div className="amber-banner">Inter-Desk Check Active: Blocked {denied} duplicate attempt from Desk X (simulated){denied ? " • recently" : ""}</div>
+      <div className="button-row"><button className="secondary" onClick={addDesk}>Add desk</button><button className="primary" onClick={syncNow}>Sync now</button></div>
+      <h2 className="section-title">Sync log</h2>
+      {db.syncLog?.length ? db.syncLog.slice(0, 5).map((l) => <p className="log-row" key={l.id}>{l.text} <small>{l.at}</small></p>) : <p className="empty">No sync activity yet.</p>}
+    </Shell>
+  );
+}
+
+function Enroll() {
+  const [form, setForm] = useState({ name: "", household: "", householdOther: "", familyMembers: [""], barangay: "", consent: false });
+  const [captured, setCaptured] = useState(false);
+  const [portrait, setPortrait] = useState("");
+  const [cameraOn, setCameraOn] = useState(false);
+  const [cameraError, setCameraError] = useState("");
+  const enrollVideoRef = useRef(null);
+  const enrollStreamRef = useRef(null);
+  const [errors, setErrors] = useState({});
+  const [pass, setPass] = useState(null);
+  useEffect(() => () => {
+    enrollStreamRef.current?.getTracks().forEach((track) => track.stop());
+  }, []);
+  useEffect(() => {
+    if (!cameraOn || !enrollStreamRef.current || !enrollVideoRef.current) return;
+    enrollVideoRef.current.srcObject = enrollStreamRef.current;
+    enrollVideoRef.current.play().catch(() => {});
+  }, [cameraOn]);
+
+  async function openEnrollCamera() {
+    setCameraError("");
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError("Camera access is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+      enrollStreamRef.current = stream;
+      setCameraOn(true);
+    } catch (error) {
+      setCameraError(error.name === "NotAllowedError"
+        ? "Camera permission was denied."
+        : "Could not open the camera.");
+    }
+  }
+
+  function closeEnrollCamera() {
+    enrollStreamRef.current?.getTracks().forEach((track) => track.stop());
+    enrollStreamRef.current = null;
+    if (enrollVideoRef.current) enrollVideoRef.current.srcObject = null;
+    setCameraOn(false);
+  }
+
+  function capturePortrait() {
+    if (!cameraOn || !enrollVideoRef.current) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = enrollVideoRef.current.videoWidth || 640;
+    canvas.height = enrollVideoRef.current.videoHeight || 480;
+    const context = canvas.getContext("2d");
+    context.translate(canvas.width, 0);
+    context.scale(-1, 1);
+    context.drawImage(enrollVideoRef.current, 0, 0, canvas.width, canvas.height);
+    setPortrait(canvas.toDataURL("image/jpeg", 0.82));
+    setCaptured(false);
+    closeEnrollCamera();
+  }
+
+  async function recapturePortrait() {
+    setPortrait("");
+    setCaptured(false);
+    await openEnrollCamera();
+  }
+
+  function typing(k, value) {
+    setForm({ ...form, [k]: value });
+  }
+  async function submit(e) {
+    e.preventDefault();
+    const err = {};
+    if (!form.name.trim()) err.name = "Full name is required";
+    if (!form.household) err.household = "Choose a household type";
+    if (form.household === "Other" && !form.householdOther.trim()) err.householdOther = "Enter the household type";
+    if (!form.familyMembers.length || form.familyMembers.some((member) => !member.trim())) err.familyMembers = "Enter the name of each family member";
+    if (!form.barangay) err.barangay = "Choose a barangay";
+    if (!captured) err.face = "Capture the face template";
+    if (!form.consent) err.consent = "Consent is required";
+    setErrors(err);
+    if (Object.keys(err).length) return;
+    const db = await readDB();
+    const householdId = crypto.randomUUID();
+    const personId = `CEB-${String(db.people.length + 8841).padStart(4, "0").slice(-4)}`;
+    const household = form.household === "Other" ? form.householdOther.trim() : form.household;
+    const familyMembers = form.familyMembers.map((member) => member.trim());
+    const person = { id: crypto.randomUUID(), personId, name: form.name.trim(), household, family: familyMembers.length, familyMembers, barangay: form.barangay, householdId, status: "Enrolled", consent: true, portrait };
+    db.people.push(person);
+    db.households.push({ id: householdId, members: familyMembers.length, memberNames: familyMembers, barangay: form.barangay });
+    await writeDB(db);
+    setPass(person);
+  }
+  return (
+    <Shell>
+      <header className="page-header"><div><p className="eyebrow">DATA ENTRY</p><h1 className="page-title">Enroll Beneficiary</h1><p className="subtitle">Create a household record and issue a relief pass.</p></div></header>
+      <form onSubmit={submit} noValidate>
+        <div className="capture-card">
+          {cameraOn
+            ? <video ref={enrollVideoRef} className="enroll-camera" autoPlay muted playsInline />
+            : portrait
+              ? <img className="portrait-preview" src={portrait} alt="Captured beneficiary portrait" />
+              : <div className="face-placeholder" />}
+          <label className="camera-switch">
+            <span><strong>Camera</strong><small>{cameraOn ? "Camera live" : captured ? "Photo saved" : portrait ? "Review captured photo" : "Off"}</small></span>
+            <input type="checkbox" checked={cameraOn} onChange={(event) => event.target.checked ? openEnrollCamera() : closeEnrollCamera()} aria-label="Turn enrollment camera on or off" />
+          </label>
+          {cameraOn && <button type="button" className="primary" onClick={capturePortrait}>Capture beneficiary photo</button>}
+          {portrait && !captured && <div className="photo-review-actions"><button type="button" className="primary" onClick={() => setCaptured(true)}>Save photo</button><button type="button" className="secondary" onClick={recapturePortrait}>Recapture</button></div>}
+          {captured && <span className="success-chip">Face Enrolled</span>}
+          {cameraError && <p className="red-banner" role="alert">{cameraError}</p>}
+          {errors.face && <p className="field-error">{errors.face}</p>}
+        </div>
+        <div className="field"><label>Full Name</label><input value={form.name} onChange={(e) => typing("name", e.target.value)} />{errors.name && <p className="field-error">{errors.name}</p>}</div>
+        <div className="field"><label htmlFor="household">Household</label><select id="household" value={form.household} onChange={(e) => typing("household", e.target.value)}><option value="">Select household type</option><option>Renter</option><option>Transient</option><option>Unlisted Evacuee</option><option>Other</option></select>{errors.household && <p className="field-error">{errors.household}</p>}{form.household === "Other" && <><input className="other-household" aria-label="Other household type" value={form.householdOther} onChange={(e) => typing("householdOther", e.target.value)} placeholder="Enter household type" />{errors.householdOther && <p className="field-error">{errors.householdOther}</p>}</>}</div>
+        <div className="field">
+          <label>Family member names</label>
+          <small className="field-hint">Enter each household member. If living alone, enter the beneficiary’s name.</small>
+          <div className="family-member-list">
+            {form.familyMembers.map((member, index) => (
+              <div className="family-member-row" key={index}>
+                <input required aria-label={`Family member ${index + 1} name`} placeholder={`Member ${index + 1} full name`} value={member} onChange={(e) => {
+                  const familyMembers = [...form.familyMembers];
+                  familyMembers[index] = e.target.value;
+                  typing("familyMembers", familyMembers);
+                }} />
+                {form.familyMembers.length > 1 && <button type="button" className="secondary small-button" aria-label={`Remove family member ${index + 1}`} onClick={() => setForm({ ...form, familyMembers: form.familyMembers.filter((_, i) => i !== index) })}>Remove</button>}
+              </div>
+            ))}
+          </div>
+          <button type="button" className="secondary small-button add-family-member" disabled={form.familyMembers.length >= 99} onClick={() => setForm({ ...form, familyMembers: [...form.familyMembers, ""] })}>Add family member</button>
+          {errors.familyMembers && <p className="field-error">{errors.familyMembers}</p>}
+        </div>
+        <div className="field"><label htmlFor="barangay">Barangay</label><select id="barangay" value={form.barangay} onChange={(e) => typing("barangay", e.target.value)}><option value="">Select barangay</option>{barangayOptions.map((name) => <option key={name}>{name}</option>)}</select>{errors.barangay && <p className="field-error">{errors.barangay}</p>}</div>
+        <label className="check-row"><input type="checkbox" checked={form.consent} onChange={(e) => setForm({ ...form, consent: e.target.checked })} /> I consent to local enrollment</label>{errors.consent && <p className="field-error">{errors.consent}</p>}
+        <button className="primary">Complete Enrollment &amp; Issue Pass</button>
+      </form>
+      {pass && <div className="modal-backdrop"><div className="pass-modal"><h2>Enrollment Pass</h2><QRCodeSVG value={JSON.stringify({ id: pass.personId, name: pass.name })} size={150} /><h3>{pass.name}</h3><p>ID #{pass.personId}</p><button className="secondary" onClick={() => window.print()}>Print</button><button className="primary" onClick={() => setPass(null)}>Done</button></div></div>}
+    </Shell>
+  );
+}
+
+function Supply() {
+  const [db, setDb] = useState(null);
+  const [selected, setSelected] = useState("");
+  const [form, setForm] = useState({ item: "", quantity: "", wave: "" });
+  const [errors, setErrors] = useState({});
+  useEffect(() => { readDB().then((data) => { setDb(data); if (!selected && data.batches[0]) setSelected(data.batches[0].id); }); }, []);
+  async function addBatch(e) {
+    e.preventDefault();
+    const err = {};
+    if (!form.item.trim()) err.item = "Item name is required";
+    if (!form.quantity || form.quantity < 1 || form.quantity > 99999) err.quantity = "Enter quantity from 1 to 99999";
+    if (!form.wave) err.wave = "Wave number is required";
+    setErrors(err); if (Object.keys(err).length) return;
+    const code = `RLF-${new Date().getFullYear()}-${String(db.batches.length + 1).padStart(4, "0")}`;
+    const batch = { id: crypto.randomUUID(), code, item: form.item.trim(), quantity: Number(form.quantity), remaining: Number(form.quantity), wave: Number(form.wave), stage: 0, stageTimes: [new Date().toISOString()] };
+    db.batches.push(batch); await writeDB(db); setDb({ ...db }); setSelected(batch.id); setForm({ item: "", quantity: "", wave: "" });
+  }
+  async function nextStage() {
+    const batch = db.batches.find((b) => b.id === selected);
+    if (!batch || batch.stage >= stages.length - 1) return;
+    batch.stage += 1;
+    batch.stageTimes = batch.stageTimes || [];
+    batch.stageTimes[batch.stage] = new Date().toISOString();
+    await writeDB(db); setDb({ ...db });
+  }
+  if (!db) return null;
+  const batch = db.batches.find((b) => b.id === selected);
+  const served = new Set(db.claims.filter((c) => c.status === "APPROVED").map((c) => c.householdId)).size;
+  const households = db.households.length;
+  const fulfilled = households ? Math.round((served / households) * 100) : 0;
+  const needed = Math.max(0, households - served);
+  return (
+    <Shell>
+      <header className="page-header"><div><p className="eyebrow">SUPPLY CONTROL</p><h1 className="page-title">Supply Chain &amp; Live Needs</h1><p className="subtitle">Track batches and relief pack handover stages.</p></div></header>
+      <form className="card" onSubmit={addBatch} noValidate>
+        <h2>Add batch</h2>
+        <div className="field"><label>Item name</label><input value={form.item} onChange={(e) => setForm({ ...form, item: e.target.value })} />{errors.item && <p className="field-error">{errors.item}</p>}</div>
+        <div className="two-fields"><div className="field"><label>Quantity</label><input type="number" value={form.quantity} onChange={(e) => setForm({ ...form, quantity: e.target.value })} />{errors.quantity && <p className="field-error">{errors.quantity}</p>}</div><div className="field"><label>Wave number</label><input type="number" value={form.wave} onChange={(e) => setForm({ ...form, wave: e.target.value })} />{errors.wave && <p className="field-error">{errors.wave}</p>}</div></div>
+        <button className="primary">Add batch</button>
+      </form>
+      {db.batches.length ? <div className="field batch-select"><label>Supply batch</label><select value={selected} onChange={(e) => setSelected(e.target.value)}>{db.batches.map((b) => <option key={b.id} value={b.id}>Batch #{b.code} — {b.item}</option>)}</select></div> : <p className="empty">No supply batches yet.</p>}
+      {batch && <>
+        <p className="subtitle">Batch #{batch.code}</p>
+        <div className="card stage-card">
+          {stages.map((stage, i) => <div className={`stage ${i < batch.stage ? "done" : i === batch.stage ? "active" : ""}`} key={stage}><span>{i <= batch.stage ? "✓" : i + 1}</span><div><strong>{stage}</strong>{i === batch.stage && <small>{served}/{batch.quantity} packs handed out</small>}{batch.stageTimes?.[i] && i <= batch.stage && <small>{new Date(batch.stageTimes[i]).toLocaleTimeString()}</small>}</div></div>)}
+          <button className="primary" disabled={batch.stage >= stages.length - 1} onClick={nextStage}>{batch.stage >= stages.length - 1 ? "All stages complete" : "Next stage"}</button>
+        </div>
+        <div className="photo-card"><div className="box-art"><i /><i /><i /></div><footer>10.3392° N, 123.9114° E • Verified <small>(simulated)</small></footer></div>
+      </>}
+      <div className="card needs-card"><div className="title-row"><h2>Needs Match: {fulfilled}% Fulfilled</h2><strong className="amber-text">({needed} Packs Needed)</strong></div><div className="progress"><i style={{ width: `${fulfilled}%` }} /></div></div>
+    </Shell>
+  );
+}
+
+function Audit() {
+  const [db, setDb] = useState(null);
+  const [hash, setHash] = useState("");
+  useEffect(() => { readDB().then(setDb); }, []);
+  useEffect(() => { if (db) shaText(reportText(db)).then(setHash); }, [db]);
+  if (!db) return null;
+  const released = db.claims.filter((c) => c.status === "APPROVED").length;
+  const duplicates = db.claims.filter((c) => c.status === "DENIED").length;
+  const signed = db.claims.length ? Math.round(db.claims.filter((c) => c.status === "APPROVED").length / db.claims.length * 100) : 100;
+  async function generate() {
+    const report = { id: crypto.randomUUID(), name: "COA-Liquidation-Report-2026.pdf", date: new Date().toISOString(), by: db.users.find((u) => u.role === "Supervisor")?.name || "Auditor", hash };
+    db.reports.unshift(report); db.queued = db.claims.filter((c) => c.status !== "APPROVED").length; await writeDB(db); setDb({ ...db });
+  }
+  async function resync() { db.queued = 0; await writeDB(db); setDb({ ...db }); }
+  function reportText(data) { return JSON.stringify({ released, duplicates, batches: data.batches, claims: data.claims }); }
+  function view(report) {
+    const text = reportText(db);
+    const win = window.open("", "_blank");
+    win.document.write(`<h1>${report.name}</h1><pre>${text}</pre><button onclick="print()">Print</button>`);
+  }
+  return (
+    <Shell>
+      <header className="page-header"><div><p className="eyebrow">AUDIT CONTROL</p><h1 className="page-title">COA Liquidation &amp; Cloud Sync</h1><p className="subtitle">Review liquidation records and queued cloud reports.</p></div></header>
+      <div className="amber-banner">{db.queued || 0} Offline Records Queued • Ready for Cloud Resync</div>
+      <div className="audit-tiles"><div><small>Packs Liquidated</small><strong>{released}</strong></div><div><small>Duplicates Blocked</small><strong>{duplicates}</strong></div><div><small>Digital Signatures Valid</small><strong>{signed}%</strong></div></div>
+      <div className="card report-card"><div className="report-heading"><span className="pdf-badge">PDF</span><h2>COA-Liquidation-Report-2026.pdf</h2></div><table><thead><tr><th>Item</th><th>Qty</th></tr></thead><tbody>{db.batches.length ? db.batches.map((b) => <tr key={b.id}><td>{b.item}</td><td>{b.quantity - b.remaining} released</td></tr>) : <tr><td>No batches</td><td>0</td></tr>}</tbody></table><p>Signed handover receipts: {released}</p><p>Duplicate claims blocked: {duplicates}</p><small>Audit hash · SHA-256 · {hash ? `${hash.slice(0, 4)}...${hash.slice(-4)}` : "calculating"}</small></div>
+      <button className="primary" onClick={generate}>Generate &amp; Export COA Report</button>
+      <h2 className="section-title">Generated reports</h2>
+      {db.reports.length ? db.reports.map((r) => <div className="row-card" key={r.id}><span>{r.name}<small>{new Date(r.date).toLocaleDateString()} • {r.by}</small></span><button className="text-button" onClick={() => view(r)}>View</button></div>) : <p className="empty">No reports generated yet.</p>}
+      <button className="secondary full" onClick={resync}>Resync to cloud (simulated)</button>
+    </Shell>
+  );
+}
+
+function Beneficiaries() {
+  const [db, setDb] = useState(null);
+  useEffect(() => { readDB().then(setDb); }, []);
+  if (!db) return null;
+
+  const approvedClaims = db.claims.filter((claim) => claim.status === "APPROVED");
+  return (
+    <Shell>
+      <header className="page-header">
+        <div>
+          <p className="eyebrow">RELEASE RECORDS</p>
+          <h1 className="page-title">Relief Beneficiaries</h1>
+          <p className="subtitle">Registered people who already received approved relief packs.</p>
+        </div>
+      </header>
+      {approvedClaims.length ? (
+        <div className="relief-photo-grid">
+          {approvedClaims.map((claim) => {
+            const person = db.people.find((item) => item.id === claim.personId);
+            const batch = db.batches.find((item) => item.id === claim.batchId);
+            return (
+              <article className="relief-photo-card" key={claim.id}>
+                {claim.photo
+                  ? <img src={claim.photo} alt={`${person?.name || "Beneficiary"} receiving relief`} />
+                  : <div className="photo-placeholder"><span>{person?.name?.split(" ").map((word) => word[0]).slice(0, 2).join("") || "RS"}</span></div>}
+                <div>
+                  <strong>{person?.name || "Beneficiary"}</strong>
+                  <small>ID #{person?.personId || "-"}</small>
+                  <span className="success-chip">{batch?.item || "Relief pack"}</span>
+                  <small>{new Date(claim.at).toLocaleString()}</small>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="empty">No approved relief releases yet.</p>
+      )}
+    </Shell>
+  );
+}
+
+function Registry() {
+  const [db, setDb] = useState(null);
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("All");
+  const [session, setSession] = useState(null);
+  const [manualForm, setManualForm] = useState({
+    personId: "", name: "", purok: "", barangay: "", birth: "",
+    civilStatus: "", contact: "", philSysNo: "",
+  });
+  const [manualError, setManualError] = useState("");
+  const [registryMessage, setRegistryMessage] = useState("");
+  useEffect(() => { readDB().then(setDb); getSession().then(setSession); }, []);
+  function makeBeneficiary(fields, source, people, households) {
+    const householdId = crypto.randomUUID();
+    const person = {
+      id: crypto.randomUUID(),
+      personId: fields.personId || nextResidentId(people),
+      name: fields.name,
+      purok: fields.purok || "",
+      barangay: fields.barangay || "",
+      birth: fields.birth || "",
+      civilStatus: fields.civilStatus || "",
+      contact: fields.contact || "",
+      philSysNo: fields.philSysNo || "",
+      household: "Individual",
+      family: 1,
+      familyMembers: [fields.name],
+      householdId,
+      status: "Enrolled",
+      registrationSource: source,
+    };
+    households.push({ id: householdId, members: 1, memberNames: [fields.name], barangay: person.barangay });
+    return person;
+  }
+  async function addManualBeneficiary(event) {
+    event.preventDefault();
+    setManualError("");
+    setRegistryMessage("");
+    const name = manualForm.name.trim();
+    if (!name) {
+      setManualError("Name is required.");
+      return;
+    }
+    const personId = manualForm.personId.trim();
+    if (personId && db.people.some((person) => String(person.personId || "").toLowerCase() === personId.toLowerCase())) {
+      setManualError("That Resident ID is already registered.");
+      return;
+    }
+    const fields = { ...manualForm, personId, name };
+    try {
+      db.people = db.people || [];
+      db.households = db.households || [];
+      db.people.push(makeBeneficiary(fields, "manual", db.people, db.households));
+      await writeDB(db);
+      setDb({ ...db });
+      setManualForm({ personId: "", name: "", purok: "", barangay: "", birth: "", civilStatus: "", contact: "", philSysNo: "" });
+      setRegistryMessage("Beneficiary added to the registry.");
+    } catch (error) {
+      setManualError(`Could not save beneficiary: ${error.message}`);
+    }
+  }
+  async function importBeneficiaries(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setManualError("");
+    setRegistryMessage("");
+    const extension = file.name.split(".").pop().toLowerCase();
+    const supportedExtensions = new Set(["csv", "tsv", "xlsx", "xls", "xlsm", "xlsb", "ods"]);
+    if (!supportedExtensions.has(extension)) {
+      setManualError("Choose a CSV, TSV, Excel, or OpenDocument spreadsheet file.");
+      return;
+    }
+    try {
+      let rows;
+      if (extension === "csv" || extension === "tsv") {
+        rows = parseCSV(await file.text(), extension === "tsv" ? "\t" : ",");
+      } else {
+        const XLSX = await import("@e965/xlsx");
+        const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
+        const firstSheetName = workbook.SheetNames[0];
+        if (!firstSheetName) throw new Error("The workbook has no worksheets.");
+        rows = XLSX.utils.sheet_to_json(workbook.Sheets[firstSheetName], {
+          header: 1,
+          raw: false,
+          defval: "",
+          blankrows: false,
+        }).map((row) => row.map((value) => String(value == null ? "" : value).trim()));
+      }
+      if (rows.length < 2) throw new Error("The file must include a header row and at least one beneficiary.");
+      const headers = rows[0].map(csvHeaderKey);
+      const column = (names) => headers.findIndex((header) => names.includes(header));
+      const columns = {
+        personId: column(["residentid", "residentno", "id"]),
+        name: column(["name", "fullname"]),
+        purok: column(["purok"]),
+        barangay: column(["brgy", "barangay"]),
+        birth: column(["birth", "birthdate", "dateofbirth"]),
+        civilStatus: column(["civilstatus"]),
+        contact: column(["contact", "contactno", "contactnumber", "mobile"]),
+        philSysNo: column(["philsysno", "philsysnumber", "philsysid"]),
+      };
+      if (columns.name < 0) throw new Error('The CSV needs a "Name" column.');
+      db.people = db.people || [];
+      db.households = db.households || [];
+      let added = 0;
+      let skipped = 0;
+      rows.slice(1).forEach((row) => {
+        const get = (key) => columns[key] < 0 ? "" : (row[columns[key]] || "").trim();
+        const fields = {
+          personId: get("personId"),
+          name: get("name"),
+          purok: get("purok"),
+          barangay: get("barangay"),
+          birth: get("birth"),
+          civilStatus: get("civilStatus"),
+          contact: get("contact"),
+          philSysNo: get("philSysNo"),
+        };
+        if (!fields.name || (fields.personId && db.people.some((person) => String(person.personId || "").toLowerCase() === fields.personId.toLowerCase()))) {
+          skipped += 1;
+          return;
+        }
+        db.people.push(makeBeneficiary(fields, "file", db.people, db.households));
+        added += 1;
+      });
+      if (added) {
+        await writeDB(db);
+        setDb({ ...db });
+      }
+      setRegistryMessage(`${added} beneficiary record${added === 1 ? "" : "s"} imported${skipped ? `; ${skipped} blank-name or duplicate-ID row${skipped === 1 ? " was" : "s were"} skipped` : ""}.`);
+    } catch (error) {
+      setManualError(`Could not import CSV: ${error.message}`);
+    }
+  }
+  function downloadCSVTemplate() {
+    const blob = new Blob([`${beneficiaryHeaders.join(",")}\r\n`], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "beneficiary-template.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  async function remove(person) {
+    if (db.claims.some((c) => c.personId === person.id)) return alert("Aid records cannot be erased");
+    if (!window.confirm(`Delete ${person.name}?`)) return;
+    db.people = db.people.filter((p) => p.id !== person.id);
+    db.households = db.households.filter((h) => h.id !== person.householdId);
+    await writeDB(db); setDb({ ...db });
+  }
+  if (!db) return null;
+  const approvedHouseholds = new Set(
+    db.claims
+      .filter((claim) => claim.status === "APPROVED")
+      .map((claim) => claim.householdId),
+  );
+  const people = db.people.filter((person) => {
+    const searchable = [person.name, person.personId, person.purok, person.barangay, person.birth, person.civilStatus, person.contact, person.philSysNo].join(" ");
+    const matchesSearch = searchable.toLowerCase().includes(search.toLowerCase());
+    const hasRelief = approvedHouseholds.has(person.householdId);
+    const matchesStatus =
+      status === "All" ||
+      (status === "Relief given" && hasRelief) ||
+      (status === "Not given" && !hasRelief);
+    return matchesSearch && matchesStatus;
+  });
+  return (
+    <Shell>
+      <header className="page-header"><div><p className="eyebrow">DATA MANAGEMENT</p><h1 className="page-title">Beneficiary Registry</h1><p className="subtitle">Add beneficiaries manually or import a CSV file. Records are saved on this device.</p><Link className="secondary registry-cta" to="/storage">System &amp; Edge Storage</Link></div></header>
+      <div className="recipient-summary beneficiary-summary">
+        <div><strong>{db.people.length}</strong><span>Beneficiaries registered</span></div>
+        <div><strong>{approvedHouseholds.size}</strong><span>Households with relief</span></div>
+        <div><strong>{Math.max(0, db.households.length - approvedHouseholds.size)}</strong><span>Households not yet served</span></div>
+      </div>
+      <section className="card beneficiary-import">
+        <div><h2>Import beneficiary file</h2><p className="muted">Upload CSV, TSV, Excel (.xlsx, .xls, .xlsm, .xlsb), or OpenDocument (.ods). The first worksheet must include Resident ID, Name, Purok, Brgy., Birth, Civil Status, Contact, and PhilSys No. Name is required; Resident ID is generated when blank.</p></div>
+        <div className="beneficiary-actions">
+          <label className="secondary file-picker">Choose spreadsheet<input type="file" accept=".csv,.tsv,.xlsx,.xls,.xlsm,.xlsb,.ods,text/csv,text/tab-separated-values,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/vnd.oasis.opendocument.spreadsheet" onChange={importBeneficiaries} /></label>
+          <button type="button" className="secondary" onClick={downloadCSVTemplate}>Download CSV template</button>
+        </div>
+      </section>
+      <form className="card beneficiary-manual-form" onSubmit={addManualBeneficiary} noValidate>
+        <h2>Add beneficiary manually</h2>
+        <div className="beneficiary-form-grid">
+          {[
+            ["personId", "Resident ID", "text"],
+            ["name", "Name *", "text"],
+            ["purok", "Purok", "text"],
+            ["barangay", "Brgy.", "text"],
+            ["birth", "Birth", "text"],
+            ["civilStatus", "Civil Status", "text"],
+            ["contact", "Contact", "tel"],
+            ["philSysNo", "PhilSys No.", "text"],
+          ].map(([key, label, type]) => (
+            <div className="field" key={key}>
+              <label htmlFor={`beneficiary-${key}`}>{label}</label>
+              <input id={`beneficiary-${key}`} type={type} value={manualForm[key]} onChange={(event) => setManualForm({ ...manualForm, [key]: event.target.value })} />
+            </div>
+          ))}
+        </div>
+        <button className="primary">Add beneficiary</button>
+      </form>
+      {manualError && <p className="red-banner" role="alert">{manualError}</p>}
+      {registryMessage && <p className="green-banner" role="status">{registryMessage}</p>}
+      <div className="registry-tools"><div className="search-only"><input placeholder="Search beneficiaries by name, ID, or details" value={search} onChange={(e) => setSearch(e.target.value)} /></div><select aria-label="Filter relief status" value={status} onChange={(e) => setStatus(e.target.value)}><option>All</option><option>Relief given</option><option>Not given</option></select></div>
+      {people.length ? <div className="registry-list"><table className="beneficiary-table">
+        <thead><tr>{beneficiaryHeaders.map((header) => <th key={header}>{header}</th>)}<th>Relief</th><th>Actions</th></tr></thead>
+        <tbody>{people.map((person) => {
+        const hasRelief = approvedHouseholds.has(person.householdId);
+        const personClaims = db.claims.filter((claim) => claim.personId === person.id && claim.status === "APPROVED");
+        const latestClaim = personClaims[0];
+        return (
+          <tr key={person.id}>
+            <td>{person.personId || "-"}</td>
+            <td>{person.name}</td>
+            <td>{person.purok || "-"}</td>
+            <td>{person.barangay || "-"}</td>
+            <td>{person.birth || "-"}</td>
+            <td>{person.civilStatus || "-"}</td>
+            <td>{person.contact || "-"}</td>
+            <td>{person.philSysNo || "-"}</td>
+            <td><span className={hasRelief ? "success-chip" : "neutral-chip"}>{hasRelief ? "Given" : "Not given"}</span>{latestClaim && <small className="beneficiary-claim-date">{new Date(latestClaim.at).toLocaleDateString()}</small>}</td>
+            <td><div className="row-actions"><Link to={`/registry/${person.id}/edit`}>Edit</Link>{session?.role === "Supervisor" && <button type="button" onClick={() => remove(person)}>Delete</button>}</div></td>
+          </tr>
+        );
+      })}</tbody></table></div> : <div className="empty-card"><p>{db.people.length ? "No beneficiaries match this search or relief filter." : "No beneficiaries registered yet."}</p><Link className="primary" to="/enroll">Enroll with the enrollment form</Link></div>}
+    </Shell>
+  );
+}
+
+function RegistryEdit() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const [db, setDb] = useState(null);
+  const [session, setSession] = useState(null);
+  const [person, setPerson] = useState(null);
+  const [errors, setErrors] = useState({});
+  useEffect(() => { readDB().then(setDb); getSession().then(setSession); }, []);
+  useEffect(() => { if (db) setPerson(db.people.find((p) => p.id === id) || null); }, [db, id]);
+  async function save(e) {
+    e.preventDefault();
+    if (session?.role !== "Supervisor") return;
+    const err = {};
+    if (!person.name.trim()) err.name = "Full name is required";
+    if (!person.barangay) err.barangay = "Choose a barangay";
+    if (person.personId && db.people.some((entry) => entry.id !== id && String(entry.personId || "").toLowerCase() === person.personId.trim().toLowerCase())) err.personId = "Resident ID is already in use";
+    setErrors(err); if (Object.keys(err).length) return;
+    db.people = db.people.map((p) => p.id === id ? person : p);
+    await writeDB(db); navigate("/registry");
+  }
+  if (!db || !session) return null;
+  if (!person) return <Shell><p className="empty">Person not found.</p></Shell>;
+  const readonly = session.role !== "Supervisor";
+  const history = db.claims.filter((c) => c.personId === person.id);
+  return (
+    <Shell>
+      <Link className="text-link" to="/registry">Back to registry</Link>
+      <h1 className="page-title">Edit beneficiary</h1>
+      <form className="card" onSubmit={save}>
+        <div className="two-fields">
+          <div className="field"><label>Resident ID</label><input value={person.personId || ""} disabled={readonly} onChange={(e) => setPerson({ ...person, personId: e.target.value })} />{errors.personId && <p className="field-error">{errors.personId}</p>}</div>
+          <div className="field"><label>Full Name</label><input value={person.name} disabled={readonly} onChange={(e) => setPerson({ ...person, name: e.target.value })} />{errors.name && <p className="field-error">{errors.name}</p>}</div>
+        </div>
+        <div className="two-fields">
+          <div className="field"><label>Purok</label><input value={person.purok || ""} disabled={readonly} onChange={(e) => setPerson({ ...person, purok: e.target.value })} /></div>
+          <div className="field"><label>Barangay</label><input value={person.barangay || ""} disabled={readonly} onChange={(e) => setPerson({ ...person, barangay: e.target.value })} />{errors.barangay && <p className="field-error">{errors.barangay}</p>}</div>
+        </div>
+        <div className="two-fields">
+          <div className="field"><label>Birth</label><input value={person.birth || ""} disabled={readonly} onChange={(e) => setPerson({ ...person, birth: e.target.value })} /></div>
+          <div className="field"><label>Civil Status</label><input value={person.civilStatus || ""} disabled={readonly} onChange={(e) => setPerson({ ...person, civilStatus: e.target.value })} /></div>
+        </div>
+        <div className="two-fields">
+          <div className="field"><label>Contact</label><input value={person.contact || ""} disabled={readonly} onChange={(e) => setPerson({ ...person, contact: e.target.value })} /></div>
+          <div className="field"><label>PhilSys No.</label><input value={person.philSysNo || ""} disabled={readonly} onChange={(e) => setPerson({ ...person, philSysNo: e.target.value })} /></div>
+        </div>
+        <div className="field"><label>Household</label><input value={person.household} disabled={readonly} onChange={(e) => setPerson({ ...person, household: e.target.value })} /></div>
+        <div className="field"><label>Family Members</label><input type="number" min="1" max="99" value={person.family} disabled={readonly} onChange={(e) => setPerson({ ...person, family: Number(e.target.value) })} /></div>
+        {!readonly && <button className="primary">Save changes</button>}
+      </form>
+      <h2 className="section-title">Claim history</h2>
+      {history.length ? history.map((c) => <div className="row-card" key={c.id}><span>{db.batches.find((b) => b.id === c.batchId)?.code || "Batch"}</span><b className={c.status.toLowerCase()}>{c.status}</b></div>) : <p className="empty">No claims yet.</p>}
+    </Shell>
+  );
+}
