@@ -4,7 +4,7 @@ export async function readDB() {
   // TODO(API): Replace localStorage with a MySQL API read.
   return JSON.parse(localStorage.getItem(KEY) || "null") || {
     users: [], people: [], households: [], batches: [], claims: [], desks: [],
-    reports: [], syncLog: [], barangays: [], queued: 0,
+    reports: [], syncLog: [], barangays: [], notifications: [], lguDeliveries: [], queued: 0,
   };
 }
 

@@ -152,8 +152,8 @@ export default function App() {
       <Route path="/verify" element={<Guard allowed={["Desk Staff", "Supervisor"]}><Verify /></Guard>} />
       <Route path="/mesh" element={<Guard><Mesh /></Guard>} />
       <Route path="/enroll" element={<Guard allowed={["Desk Staff", "Supervisor"]}><Enroll /></Guard>} />
-      <Route path="/supply" element={<Guard allowed={["Warehouse", "Supervisor"]}><Supply /></Guard>} />
-      <Route path="/audit" element={<Guard allowed={["Supervisor", "Auditor"]}><Audit /></Guard>} />
+      <Route path="/supply" element={<Guard><Supply /></Guard>} />
+      <Route path="/audit" element={<Guard><Audit /></Guard>} />
       <Route path="/beneficiaries" element={<Guard><Beneficiaries /></Guard>} />
       <Route path="/registry" element={<Guard><Registry /></Guard>} />
       <Route path="/registry/:id/edit" element={<Guard><RegistryEdit /></Guard>} />
@@ -583,54 +583,253 @@ function Enroll() {
 
 function Supply() {
   const [db, setDb] = useState(null);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [cameraError, setCameraError] = useState("");
+  const [qrCode, setQrCode] = useState("");
+  const [uploadedQrImage, setUploadedQrImage] = useState("");
+  const [trackingSeconds, setTrackingSeconds] = useState(0);
   const [selected, setSelected] = useState("");
-  const [form, setForm] = useState({ item: "", quantity: "", wave: "" });
-  const [errors, setErrors] = useState({});
-  useEffect(() => { readDB().then((data) => { setDb(data); if (!selected && data.batches[0]) setSelected(data.batches[0].id); }); }, []);
-  async function addBatch(e) {
-    e.preventDefault();
-    const err = {};
-    if (!form.item.trim()) err.item = "Item name is required";
-    if (!form.quantity || form.quantity < 1 || form.quantity > 99999) err.quantity = "Enter quantity from 1 to 99999";
-    if (!form.wave) err.wave = "Wave number is required";
-    setErrors(err); if (Object.keys(err).length) return;
-    const code = `RLF-${new Date().getFullYear()}-${String(db.batches.length + 1).padStart(4, "0")}`;
-    const batch = { id: crypto.randomUUID(), code, item: form.item.trim(), quantity: Number(form.quantity), remaining: Number(form.quantity), wave: Number(form.wave), stage: 0, stageTimes: [new Date().toISOString()] };
-    db.batches.push(batch); await writeDB(db); setDb({ ...db }); setSelected(batch.id); setForm({ item: "", quantity: "", wave: "" });
+  const [notice, setNotice] = useState("");
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const scanRef = useRef(null);
+  const trackingTimersRef = useRef([]);
+  useEffect(() => {
+    readDB().then((data) => {
+      data.lguDeliveries = data.lguDeliveries || [];
+      data.notifications = data.notifications || [];
+      setDb(data);
+      if (data.lguDeliveries[0]) setSelected(data.lguDeliveries[0].id);
+    });
+  }, []);
+  useEffect(() => () => {
+    closeCamera();
+    trackingTimersRef.current.forEach((timer) => clearTimeout(timer));
+  }, []);
+
+  async function openCamera() {
+    setCameraError("");
+    try {
+      const stream = await navigator.mediaDevices?.getUserMedia({ video: { facingMode: "environment" } });
+      if (!stream) throw new Error("Camera access is unavailable");
+      streamRef.current = stream;
+      if (videoRef.current) videoRef.current.srcObject = stream;
+      setCameraOn(true);
+      if (!("BarcodeDetector" in window)) {
+        setCameraError("Automatic QR detection is unavailable here. Enter the LGU QR code manually.");
+        return;
+      }
+      const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+      const scan = async () => {
+        if (!videoRef.current || videoRef.current.readyState < 2) {
+          scanRef.current = requestAnimationFrame(scan);
+          return;
+        }
+        try {
+          const codes = await detector.detect(videoRef.current);
+          if (codes[0]?.rawValue) await registerScan(codes[0].rawValue);
+        } catch (_) {}
+        scanRef.current = requestAnimationFrame(scan);
+      };
+      scanRef.current = requestAnimationFrame(scan);
+    } catch (error) {
+      setCameraError(error.message || "Unable to open the camera.");
+    }
   }
-  async function nextStage() {
-    const batch = db.batches.find((b) => b.id === selected);
-    if (!batch || batch.stage >= stages.length - 1) return;
-    batch.stage += 1;
-    batch.stageTimes = batch.stageTimes || [];
-    batch.stageTimes[batch.stage] = new Date().toISOString();
-    await writeDB(db); setDb({ ...db });
+  function closeCamera() {
+    if (scanRef.current) cancelAnimationFrame(scanRef.current);
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCameraOn(false);
+  }
+  async function uploadQrImage(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setCameraError("Please upload an image containing a QR code.");
+      return;
+    }
+    setCameraError("");
+    const previewUrl = URL.createObjectURL(file);
+    setUploadedQrImage(previewUrl);
+    if (!("BarcodeDetector" in window)) {
+      setCameraError("This browser cannot decode uploaded QR images. Enter the QR code manually.");
+      return;
+    }
+    try {
+      const bitmap = await createImageBitmap(file);
+      const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+      const codes = await detector.detect(bitmap);
+      bitmap.close?.();
+      if (!codes[0]?.rawValue) {
+        setCameraError("No QR code was detected in the uploaded image.");
+        return;
+      }
+      await registerScan(codes[0].rawValue);
+    } catch (error) {
+      setCameraError(error.message || "Unable to read the uploaded QR image.");
+    }
+  }
+  function parseQr(raw) {
+    try {
+      const payload = JSON.parse(raw);
+      return {
+        code: String(payload.code || payload.qrCode || payload.id || ""),
+        lgu: String(payload.lgu || payload.municipality || payload.name || "LGU"),
+        items: String(payload.items || payload.relief || payload.description || "Relief pack"),
+        quantity: Number(payload.quantity || payload.packs || 0),
+      };
+    } catch (_) {
+      return { code: raw.trim(), lgu: "LGU", items: "Relief pack", quantity: 0 };
+    }
+  }
+  function scheduleDelivery(deliveryId) {
+    trackingTimersRef.current.forEach((timer) => clearTimeout(timer));
+    trackingTimersRef.current = [];
+    setTrackingSeconds(10);
+
+    const stageNames = ["Central Warehouse", "LGU Received", "In Transit", "Barangay Deployment", "Delivered"];
+    [1, 2, 3, 4].forEach((targetStage, index) => {
+      const timer = setTimeout(async () => {
+        const latestDb = await readDB();
+        const tracked = latestDb.lguDeliveries.find((item) => item.id === deliveryId);
+        if (!tracked || tracked.delivered) return;
+
+        const at = new Date().toISOString();
+        tracked.stage = Math.min(targetStage, 4);
+        tracked.scans = tracked.scans || [];
+        tracked.scans.unshift({ at, location: stageNames[tracked.stage], station: "Automatic route tracking" });
+        tracked.delivered = tracked.stage === 4;
+        tracked.deliveredAt = tracked.delivered ? at : "";
+        latestDb.notifications = latestDb.notifications || [];
+        latestDb.notifications.unshift({
+          id: crypto.randomUUID(),
+          type: tracked.delivered ? "delivered" : "tracking",
+          title: tracked.delivered ? "Relief pack delivered" : "Supply location updated",
+          message: `${tracked.code} • ${tracked.lgu} • ${stageNames[tracked.stage]}`,
+          at,
+          read: false,
+        });
+        await writeDB(latestDb);
+        setDb({ ...latestDb });
+        setNotice(tracked.delivered ? `${tracked.lgu} confirmed delivery.` : `Supply moved to ${stageNames[tracked.stage]}.`);
+        if (tracked.delivered) setTrackingSeconds(0);
+      }, (index + 1) * 2500);
+      trackingTimersRef.current.push(timer);
+    });
+
+    const countdownTimer = setInterval(() => {
+      setTrackingSeconds((seconds) => seconds > 0 ? seconds - 1 : 0);
+    }, 1000);
+    trackingTimersRef.current.push(countdownTimer);
+  }
+  async function registerScan(raw) {
+    if (!raw.trim()) return;
+    const payload = parseQr(raw);
+    if (!payload.code) {
+      setNotice("Invalid LGU QR code.");
+      return;
+    }
+    let delivery = db.lguDeliveries.find((item) => item.code === payload.code);
+    const at = new Date().toISOString();
+    if (!delivery) {
+      delivery = {
+        id: crypto.randomUUID(),
+        code: payload.code,
+        lgu: payload.lgu,
+        items: payload.items,
+        quantity: payload.quantity,
+        stage: 0,
+        delivered: false,
+        scans: [],
+      };
+      db.lguDeliveries.unshift(delivery);
+    }
+    const stageNames = ["Central Warehouse", "LGU Received", "In Transit", "Barangay Deployment", "Delivered"];
+    delivery.scans = delivery.scans || [];
+    delivery.scans.unshift({ at, location: stageNames[Math.min(delivery.stage, 4)], station: "QR checkpoint" });
+    if (delivery.stage < 4) delivery.stage += 1;
+    delivery.delivered = delivery.stage === 4;
+    delivery.deliveredAt = delivery.delivered ? at : delivery.deliveredAt || "";
+    db.notifications.unshift({ id: crypto.randomUUID(), type: delivery.delivered ? "delivered" : "tracking", title: delivery.delivered ? "Relief pack delivered" : "LGU supply scanned", message: `${payload.code} • ${payload.lgu} • ${delivery.delivered ? "Delivered" : stageNames[delivery.stage]}`, at, read: false });
+    await writeDB(db);
+    setDb({ ...db });
+    setSelected(delivery.id);
+    setQrCode("");
+    setNotice(`QR detected. Tracking ${payload.lgu} to the delivery point.`);
+    closeCamera();
+    if (!delivery.delivered) scheduleDelivery(delivery.id);
   }
   if (!db) return null;
-  const batch = db.batches.find((b) => b.id === selected);
-  const served = new Set(db.claims.filter((c) => c.status === "APPROVED").map((c) => c.householdId)).size;
-  const households = db.households.length;
-  const fulfilled = households ? Math.round((served / households) * 100) : 0;
-  const needed = Math.max(0, households - served);
+  const delivery = db.lguDeliveries.find((item) => item.id === selected);
+  const stageNames = ["Central Warehouse", "LGU Received", "In Transit", "Barangay Deployment", "Delivered"];
+  const routePositions = [
+    { left: "8%", top: "78%" },
+    { left: "28%", top: "60%" },
+    { left: "48%", top: "72%" },
+    { left: "68%", top: "42%" },
+    { left: "88%", top: "24%" },
+  ];
+  const markerPosition = delivery ? routePositions[delivery.stage] : routePositions[0];
   return (
     <Shell>
-      <header className="page-header"><div><p className="eyebrow">SUPPLY CONTROL</p><h1 className="page-title">Supply Chain &amp; Live Needs</h1><p className="subtitle">Track batches and relief pack handover stages.</p></div></header>
-      <form className="card" onSubmit={addBatch} noValidate>
-        <h2>Add batch</h2>
-        <div className="field"><label>Item name</label><input value={form.item} onChange={(e) => setForm({ ...form, item: e.target.value })} />{errors.item && <p className="field-error">{errors.item}</p>}</div>
-        <div className="two-fields"><div className="field"><label>Quantity</label><input type="number" value={form.quantity} onChange={(e) => setForm({ ...form, quantity: e.target.value })} />{errors.quantity && <p className="field-error">{errors.quantity}</p>}</div><div className="field"><label>Wave number</label><input type="number" value={form.wave} onChange={(e) => setForm({ ...form, wave: e.target.value })} />{errors.wave && <p className="field-error">{errors.wave}</p>}</div></div>
-        <button className="primary">Add batch</button>
-      </form>
-      {db.batches.length ? <div className="field batch-select"><label>Supply batch</label><select value={selected} onChange={(e) => setSelected(e.target.value)}>{db.batches.map((b) => <option key={b.id} value={b.id}>Batch #{b.code} — {b.item}</option>)}</select></div> : <p className="empty">No supply batches yet.</p>}
-      {batch && <>
-        <p className="subtitle">Batch #{batch.code}</p>
-        <div className="card stage-card">
-          {stages.map((stage, i) => <div className={`stage ${i < batch.stage ? "done" : i === batch.stage ? "active" : ""}`} key={stage}><span>{i <= batch.stage ? "✓" : i + 1}</span><div><strong>{stage}</strong>{i === batch.stage && <small>{served}/{batch.quantity} packs handed out</small>}{batch.stageTimes?.[i] && i <= batch.stage && <small>{new Date(batch.stageTimes[i]).toLocaleTimeString()}</small>}</div></div>)}
-          <button className="primary" disabled={batch.stage >= stages.length - 1} onClick={nextStage}>{batch.stage >= stages.length - 1 ? "All stages complete" : "Next stage"}</button>
+      <header className="page-header"><div><p className="eyebrow">LGU RELIEF TRACKING</p><h1 className="page-title">QR Supply Tracker</h1><p className="subtitle">Scan an LGU relief-pack QR code to record every handover point.</p></div></header>
+      {notice && <div className="green-banner delivery-notice" role="status"><strong>{notice}</strong><button type="button" onClick={() => setNotice("")} aria-label="Dismiss notification">×</button></div>}
+      {trackingSeconds > 0 && <div className="tracking-progress" role="status"><span>Tracking delivery</span><b>{trackingSeconds}s</b><i style={{ width: `${(10 - trackingSeconds) * 10}%` }} /></div>}
+      <div className={`qr-scanner ${cameraOn ? "scanning" : ""}`}>
+        {cameraOn
+          ? <video ref={videoRef} autoPlay muted playsInline />
+          : delivery
+            ? <div className="shipment-map-preview">
+                <div className="map-grid" />
+                <div className="shipment-map-heading"><strong>{delivery.lgu}</strong><span>{delivery.delivered ? "DELIVERED" : "SUPPLY IN TRANSIT"}</span></div>
+                <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="8,78 28,60 48,72 68,42 88,24" /></svg>
+                <span className="shipment-map-stop stop-start">Warehouse</span>
+                <span className="shipment-map-stop stop-middle">LGU Hub</span>
+                <span className="shipment-map-stop stop-end">Delivery</span>
+                <span className={`shipment-vehicle ${trackingSeconds > 0 && !delivery.delivered ? "moving" : ""}`} style={!trackingSeconds || delivery.delivered ? { left: routePositions[delivery.stage].left, top: routePositions[delivery.stage].top } : undefined} aria-label="Supply vehicle location">🚚</span>
+                <small className="map-simulation-note">Route tracking shown for demonstration</small>
+              </div>
+            : uploadedQrImage
+              ? <img className="uploaded-qr-preview" src={uploadedQrImage} alt="Uploaded LGU relief QR code" />
+              : <div className="qr-placeholder"><span>QR</span><strong>Scan LGU relief-pack QR</strong></div>}
+        {cameraOn && <div className="qr-frame"><i /><i /><i /><i /></div>}
+      </div>
+      {cameraError && <p className="red-banner" role="alert">{cameraError}</p>}
+      <div className="qr-actions">
+        <button className={cameraOn ? "secondary" : "primary"} onClick={cameraOn ? closeCamera : openCamera}>{cameraOn ? "Stop scanner" : "Scan QR code"}</button>
+        <label className="file-picker upload-qr-button">
+          Upload QR image
+          <input type="file" accept="image/*" onChange={uploadQrImage} />
+        </label>
+        <div className="field"><label>Or enter QR code</label><input value={qrCode} onChange={(e) => setQrCode(e.target.value)} placeholder="LGU-QR-2026-001" /></div>
+        <button className="secondary" disabled={!qrCode.trim()} onClick={() => registerScan(qrCode)}>Track code</button>
+      </div>
+      {delivery && <>
+        <div className="card lgu-tracking-card">
+          <div className="title-row"><div><p className="tracking-label">TRACKED LGU DELIVERY</p><h2>{delivery.lgu}</h2></div><span className={delivery.delivered ? "map-status delivered" : "map-status"}>{delivery.delivered ? "DELIVERED" : "IN TRANSIT"}</span></div>
+          <p className="tracking-code">{delivery.code}</p>
+          {delivery.quantity > 0 && <p className="tracking-meta">{delivery.quantity} relief packs • {delivery.items}</p>}
+          <div className="supply-route">
+            {stageNames.map((stage, index) => <div className={`route-stage ${index < delivery.stage ? "done" : index === delivery.stage ? "active" : ""}`} key={stage}><span>{index <= delivery.stage ? "✓" : index + 1}</span><small>{stage}</small></div>)}
+          </div>
+          <div className="supply-map" aria-label={`Tracking map for ${delivery.code}`}>
+            <div className="map-grid" />
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="8,78 28,60 48,72 68,42 88,24" /></svg>
+            {stageNames.map((stage, index) => <span className={`map-point point-${index}`} key={stage}>{stage}</span>)}
+            <span className={`supply-marker ${delivery.delivered ? "delivered" : ""}`} style={{ left: markerPosition.left, top: markerPosition.top }}><span>●</span></span>
+          </div>
+          <footer className="tracking-footer">Latest scan: {delivery.scans?.[0] ? new Date(delivery.scans[0].at).toLocaleString() : "No scan yet"} • Verified locally</footer>
         </div>
-        <div className="photo-card"><div className="box-art"><i /><i /><i /></div><footer>10.3392° N, 123.9114° E • Verified <small>(simulated)</small></footer></div>
+        <div className="card scan-history">
+          <h2>QR Scan History</h2>
+          {delivery.scans?.length ? delivery.scans.map((scan, index) => <div className="scan-row" key={`${scan.at}-${index}`}><span className="scan-dot">✓</span><div><strong>{scan.location}</strong><small>{new Date(scan.at).toLocaleString()} • {scan.station}</small></div></div>) : <p className="empty">No scan history.</p>}
+        </div>
       </>}
-      <div className="card needs-card"><div className="title-row"><h2>Needs Match: {fulfilled}% Fulfilled</h2><strong className="amber-text">({needed} Packs Needed)</strong></div><div className="progress"><i style={{ width: `${fulfilled}%` }} /></div></div>
+      {db.lguDeliveries.length > 0 && <div className="card lgu-list"><h2>Tracked LGU deliveries</h2>{db.lguDeliveries.map((item) => <button type="button" className={`lgu-row ${item.id === selected ? "selected" : ""}`} key={item.id} onClick={() => setSelected(item.id)}><span><strong>{item.lgu}</strong><small>{item.code}</small></span><b className={item.delivered ? "approved" : "flagged"}>{item.delivered ? "DELIVERED" : stageNames[item.stage]}</b></button>)}</div>}
+      {db.lguDeliveries.length === 0 && <p className="empty">No LGU relief packs tracked yet.</p>}
     </Shell>
   );
 }

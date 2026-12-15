@@ -3,8 +3,8 @@
 	"tasks": [
 		{
 			"label": "Run Vite dev server",
-			"type": "shell",
-			"command": "npm",
+			"type": "process",
+			"command": "npm.cmd",
 			"args": [
 				"run",
 				"dev",
@@ -13,7 +13,17 @@
 				"127.0.0.1"
 			],
 			"isBackground": true,
-			"problemMatcher": []
+			"problemMatcher": {
+				"owner": "vite",
+				"pattern": {
+					"regexp": "^$"
+				},
+				"background": {
+					"activeOnStart": true,
+					"beginsPattern": ".*",
+					"endsPattern": ".*Local:.*"
+				}
+			}
 		},
 		{
 			"label": "Run Vite dev server via cmd",
