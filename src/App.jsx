@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams, Link } from "react-router-dom";
 import { QRCodeSVG } from "qrcode.react";
 import Login from "./pages/Login";
-import { readDB, writeDB, hashPassword, shaText, getSession, clearSession } from "./db";
+import { readDB, writeDB, hashPassword, getSession, clearSession } from "./db";
 
 const roles = ["Desk Staff", "Supervisor", "Warehouse", "Auditor"];
 const stages = ["Warehouse Dispatch", "In Transit", "Hub Arrival", "Desk Allocation", "Beneficiary Handover"];
@@ -405,7 +405,9 @@ function Verify() {
 
 function Mesh() {
   const [db, setDb] = useState(null);
-  const [synced, setSynced] = useState(false);
+  const [showNearbyDevices, setShowNearbyDevices] = useState(false);
+  const [selectedDevices, setSelectedDevices] = useState([]);
+  const [syncFeedback, setSyncFeedback] = useState("");
   useEffect(() => { readDB().then(setDb); }, []);
   async function addDesk() {
     db.desks.push({ id: crypto.randomUUID(), name: `Desk ${String.fromCharCode(66 + db.desks.length)}` });
@@ -413,30 +415,84 @@ function Mesh() {
     await writeDB(db); setDb({ ...db });
   }
   async function syncNow() {
-    setSynced(true);
-    db.syncLog = [{ id: crypto.randomUUID(), text: "Mesh sync completed (simulated)", at: "Now" }, ...(db.syncLog || [])];
-    await writeDB(db); setDb({ ...db });
+    if (!selectedDevices.length) {
+      setSyncFeedback("Select one or more nearby PCs before syncing.");
+      return;
+    }
+    const entries = selectedDevices.map((deviceName) => ({
+      id: crypto.randomUUID(),
+      text: `Mesh sync completed with ${deviceName}`,
+      at: "Now",
+    }));
+    db.syncLog = [...entries, ...(db.syncLog || [])];
+    await writeDB(db);
+    setDb({ ...db });
+    setSyncFeedback(`Synced ${selectedDevices.length} device${selectedDevices.length === 1 ? "" : "s"}.`);
+  }
+  function toggleDeviceSelection(deviceName) {
+    setSyncFeedback("");
+    setSelectedDevices((current) => current.includes(deviceName)
+      ? current.filter((name) => name !== deviceName)
+      : [...current, deviceName]);
   }
   if (!db) return null;
-  const denied = db.claims.filter((c) => c.status === "DENIED").length;
   return (
     <Shell>
       <p className="eyebrow">LOCAL NETWORK</p>
       <h1 className="page-title">P2P Mesh Network</h1>
       <span className="pill blue-pill">Wi-Fi Direct + BLE <small>simulated</small></span>
-      <div className="mesh-card">
-        <svg viewBox="0 0 260 170" aria-label="Simulated desk mesh">
-          <g stroke="#9CB0C4" strokeWidth="2" strokeDasharray="6 6"><line x1="130" y1="85" x2="55" y2="40" /><line x1="130" y1="85" x2="205" y2="40" /><line x1="130" y1="85" x2="205" y2="125" /></g>
-          <circle cx="130" cy="85" r="27" fill="#0B2545" /><text x="130" y="90" textAnchor="middle" fill="white">A</text>
-          <circle cx="55" cy="40" r="19" fill="#fff" stroke="#2E7D32" strokeWidth="3" /><text x="55" y="45" textAnchor="middle">B</text>
-          <circle cx="205" cy="40" r="19" fill="#fff" stroke="#2E7D32" strokeWidth="3" /><text x="205" y="45" textAnchor="middle">C</text>
-          <circle cx="205" cy="125" r="19" fill="#fff" stroke="#2E7D32" strokeWidth="3" /><text x="205" y="130" textAnchor="middle">D</text>
-        </svg>
+      <div className="pc-network" aria-label="Nearby device search" role="status">
+        <div className="device-search-state">
+          <span className="device-search-radar" aria-hidden="true">
+            <i className="radar-wave radar-wave-one" />
+            <i className="radar-wave radar-wave-two" />
+            <i className="radar-wave radar-wave-three" />
+            <i className="radar-wave radar-wave-four" />
+            <i className="radar-wave radar-wave-five" />
+            <i className="radar-dot radar-dot-one" />
+            <i className="radar-dot radar-dot-two" />
+            <i className="radar-dot radar-dot-three" />
+            <i className="radar-dot radar-dot-four" />
+            <i className="radar-dot radar-dot-five" />
+            <i className="radar-dot radar-dot-six" />
+            <i className="radar-dot radar-dot-seven" />
+            <i className="radar-dot radar-dot-eight" />
+            <i className="radar-dot radar-dot-nine" />
+            <i className="radar-dot radar-dot-ten" />
+            <i className="radar-dot radar-dot-eleven" />
+            <i className="radar-dot radar-dot-twelve" />
+            <i className="radar-dot radar-dot-thirteen" />
+            <i className="radar-dot radar-edge-top-one" />
+            <i className="radar-dot radar-edge-top-two" />
+            <i className="radar-dot radar-edge-top-three" />
+            <i className="radar-dot radar-edge-top-four" />
+            <i className="radar-dot radar-edge-bottom-one" />
+            <i className="radar-dot radar-edge-bottom-two" />
+            <i className="radar-dot radar-edge-bottom-three" />
+            <i className="radar-dot radar-edge-bottom-four" />
+            <i className="radar-dot radar-edge-left-one" />
+            <i className="radar-dot radar-edge-left-two" />
+            <i className="radar-dot radar-edge-right-one" />
+            <i className="radar-dot radar-edge-right-two" />
+          </span>
+        </div>
+        {showNearbyDevices && <div className="nearby-results" role="list" aria-label="Nearby devices">
+          <div className="nearby-results-heading"><span><strong>Nearby devices</strong><small>Select PCs to sync</small></span><button type="button" className="nearby-results-close" aria-label="Close nearby devices" onClick={() => setShowNearbyDevices(false)}>×</button></div>
+          {[
+            { name: "PC-01", detail: "18 m · Strong signal", left: "25%", top: "45%" },
+            { name: "PC-02", detail: "42 m · Good signal", left: "75%", top: "45%" },
+            { name: "PC-03", detail: "76 m · Fair signal", left: "50%", top: "78%" },
+          ].map((device, index) => <button type="button" className={`nearby-result-device ${selectedDevices.includes(device.name) ? "selected" : ""}`} role="listitem" aria-pressed={selectedDevices.includes(device.name)} key={device.name} style={{ left: device.left, top: device.top, animationDelay: `${index * 0.5}s` }} onClick={() => toggleDeviceSelection(device.name)}>
+            <span className="nearby-pc-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8M12 17v4" /></svg></span>
+            <strong>{device.name}</strong><small>{selectedDevices.includes(device.name) ? "Selected for sync" : device.detail}</small>
+          </button>)}
+        </div>}
       </div>
-      <div className="node-card primary-node"><strong>Desk A (This Device) — Primary Node</strong></div>
-      {["B", "C", "D"].map((d, i) => <div className="node-card" key={d}><span className="green-dot" /><strong>Desk {d} ({18 + i * 7}m away)</strong><small>Synced {synced ? "just now" : `${i + 1}s ago`} • {db.people.length} records</small></div>)}
-      <div className="amber-banner">Inter-Desk Check Active: Blocked {denied} duplicate attempt from Desk X (simulated){denied ? " • recently" : ""}</div>
+      <div className="mesh-connect-action">
+        <button className="primary mesh-connect-button" type="button" onClick={() => setShowNearbyDevices(true)}>Connect nearby device</button>
+      </div>
       <div className="button-row"><button className="secondary" onClick={addDesk}>Add desk</button><button className="primary" onClick={syncNow}>Sync now</button></div>
+      {syncFeedback && <p className={syncFeedback.startsWith("Select") ? "amber-banner" : "green-banner"} role="status">{syncFeedback}</p>}
       <h2 className="section-title">Sync log</h2>
       {db.syncLog?.length ? db.syncLog.slice(0, 5).map((l) => <p className="log-row" key={l.id}>{l.text} <small>{l.at}</small></p>) : <p className="empty">No sync activity yet.</p>}
     </Shell>
@@ -836,34 +892,49 @@ function Supply() {
 
 function Audit() {
   const [db, setDb] = useState(null);
-  const [hash, setHash] = useState("");
   useEffect(() => { readDB().then(setDb); }, []);
-  useEffect(() => { if (db) shaText(reportText(db)).then(setHash); }, [db]);
   if (!db) return null;
   const released = db.claims.filter((c) => c.status === "APPROVED").length;
   const duplicates = db.claims.filter((c) => c.status === "DENIED").length;
   const signed = db.claims.length ? Math.round(db.claims.filter((c) => c.status === "APPROVED").length / db.claims.length * 100) : 100;
-  async function generate() {
-    const report = { id: crypto.randomUUID(), name: "COA-Liquidation-Report-2026.pdf", date: new Date().toISOString(), by: db.users.find((u) => u.role === "Supervisor")?.name || "Auditor", hash };
-    db.reports.unshift(report); db.queued = db.claims.filter((c) => c.status !== "APPROVED").length; await writeDB(db); setDb({ ...db });
-  }
-  async function resync() { db.queued = 0; await writeDB(db); setDb({ ...db }); }
-  function reportText(data) { return JSON.stringify({ released, duplicates, batches: data.batches, claims: data.claims }); }
-  function view(report) {
-    const text = reportText(db);
-    const win = window.open("", "_blank");
-    win.document.write(`<h1>${report.name}</h1><pre>${text}</pre><button onclick="print()">Print</button>`);
+  const auditLogs = db.auditLogs || [];
+  async function downloadAuditLog() {
+    const updatedDB = {
+      ...db,
+      auditLogs: [{
+        id: crypto.randomUUID(),
+        at: new Date().toISOString(),
+        actor: JSON.parse(localStorage.getItem("session") || "null")?.name || "System",
+        area: "Audit",
+        action: "Audit log exported",
+        details: "Downloaded audit history as CSV",
+      }, ...auditLogs],
+    };
+    await writeDB(updatedDB);
+    setDb({ ...updatedDB });
+    const columns = ["Date and time", "User", "Area", "Action", "Details"];
+    const escapeCSV = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+    const rows = updatedDB.auditLogs.map((entry) => [entry.at, entry.actor, entry.area, entry.action, entry.details]);
+    const csv = [columns, ...rows].map((row) => row.map(escapeCSV).join(",")).join("\r\n");
+    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `resqsync-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   return (
     <Shell>
-      <header className="page-header"><div><p className="eyebrow">AUDIT CONTROL</p><h1 className="page-title">COA Liquidation &amp; Cloud Sync</h1><p className="subtitle">Review liquidation records and queued cloud reports.</p></div></header>
-      <div className="amber-banner">{db.queued || 0} Offline Records Queued • Ready for Cloud Resync</div>
+      <header className="page-header"><div><p className="eyebrow">AUDIT CONTROL</p><h1 className="page-title">System Audit Trail</h1><p className="subtitle">Review recorded system changes and download the activity history.</p></div><button className="primary audit-download" type="button" onClick={downloadAuditLog}>Download audit log</button></header>
       <div className="audit-tiles"><div><small>Packs Liquidated</small><strong>{released}</strong></div><div><small>Duplicates Blocked</small><strong>{duplicates}</strong></div><div><small>Digital Signatures Valid</small><strong>{signed}%</strong></div></div>
-      <div className="card report-card"><div className="report-heading"><span className="pdf-badge">PDF</span><h2>COA-Liquidation-Report-2026.pdf</h2></div><table><thead><tr><th>Item</th><th>Qty</th></tr></thead><tbody>{db.batches.length ? db.batches.map((b) => <tr key={b.id}><td>{b.item}</td><td>{b.quantity - b.remaining} released</td></tr>) : <tr><td>No batches</td><td>0</td></tr>}</tbody></table><p>Signed handover receipts: {released}</p><p>Duplicate claims blocked: {duplicates}</p><small>Audit hash · SHA-256 · {hash ? `${hash.slice(0, 4)}...${hash.slice(-4)}` : "calculating"}</small></div>
-      <button className="primary" onClick={generate}>Generate &amp; Export COA Report</button>
-      <h2 className="section-title">Generated reports</h2>
-      {db.reports.length ? db.reports.map((r) => <div className="row-card" key={r.id}><span>{r.name}<small>{new Date(r.date).toLocaleDateString()} • {r.by}</small></span><button className="text-button" onClick={() => view(r)}>View</button></div>) : <p className="empty">No reports generated yet.</p>}
-      <button className="secondary full" onClick={resync}>Resync to cloud (simulated)</button>
+      <section className="card audit-trail-card">
+        <div className="audit-trail-heading"><div><h2>Recorded activity</h2><p>{auditLogs.length} event{auditLogs.length === 1 ? "" : "s"} saved on this device</p></div></div>
+        {auditLogs.length ? <div className="audit-table-wrap"><table className="audit-table"><thead><tr><th>Date &amp; time</th><th>User</th><th>Area</th><th>Action</th><th>Details</th></tr></thead><tbody>
+          {auditLogs.map((entry) => <tr key={entry.id}><td>{new Date(entry.at).toLocaleString()}</td><td>{entry.actor || "System"}</td><td>{entry.area}</td><td>{entry.action}</td><td>{entry.details}</td></tr>)}
+        </tbody></table></div> : <p className="empty">No system activity has been recorded yet. Changes will appear here as the system is used.</p>}
+      </section>
     </Shell>
   );
 }
