@@ -1,4 +1,9 @@
 const KEY = "resqsync";
+const PENDING_PEOPLE_KEY = "resqsync:pendingPeople";
+const EMPTY_DB = {
+  users: [], people: [], households: [], batches: [], claims: [], desks: [],
+  reports: [], syncLog: [], barangays: [], notifications: [], lguDeliveries: [], auditLogs: [], queued: 0,
+};
 const AUDITED_COLLECTIONS = [
   ["users", "Accounts"],
   ["people", "Beneficiary records"],
@@ -12,6 +17,7 @@ const AUDITED_COLLECTIONS = [
   ["lguDeliveries", "LGU deliveries"],
   ["notifications", "Notifications"],
 ];
+let lastReadDB = null;
 
 function parseStoredDB(value) {
   const parsed = JSON.parse(value || "null");
@@ -55,24 +61,121 @@ function createAuditEntries(previous, next) {
   });
 }
 
-export async function readDB() {
-  // TODO(API): Replace localStorage with a MySQL API read.
-  return parseStoredDB(localStorage.getItem(KEY)) || {
-    users: [], people: [], households: [], batches: [], claims: [], desks: [],
-    reports: [], syncLog: [], barangays: [], notifications: [], lguDeliveries: [], auditLogs: [], queued: 0,
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function readPendingPeople() {
+  return JSON.parse(localStorage.getItem(PENDING_PEOPLE_KEY) || "[]");
+}
+
+async function responseError(response) {
+  let message = `API request failed (${response.status}).`;
+  try {
+    const body = await response.json();
+    if (body.message) message = body.message;
+  } catch {
+    // The dev proxy may return a non-JSON error when the local API is unavailable.
+  }
+  const error = new Error(message);
+  error.statusCode = response.status;
+  return error;
+}
+
+async function requestPeopleSync(changes) {
+  const response = await fetch("/api/people/sync", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+  if (!response.ok) throw await responseError(response);
+}
+
+async function flushPendingPeople() {
+  const pending = readPendingPeople();
+  while (pending.length) {
+    await requestPeopleSync(pending[0]);
+    pending.shift();
+    localStorage.setItem(PENDING_PEOPLE_KEY, JSON.stringify(pending));
+  }
+}
+
+function diffRows(previousRows, nextRows) {
+  const previous = new Map((previousRows || []).map((row) => [row.id, row]));
+  const next = new Map((nextRows || []).map((row) => [row.id, row]));
+  return {
+    upsert: [...next.values()].filter((row) => JSON.stringify(previous.get(row.id)) !== JSON.stringify(row)),
+    delete: [...previous.keys()].filter((id) => !next.has(id)),
   };
 }
 
+function mergeRows(localRows, remoteRows, pending, collection) {
+  const rows = new Map((localRows || []).map((row) => [row.id, row]));
+  remoteRows.forEach((row) => rows.set(row.id, row));
+  pending.forEach((change) => {
+    change[collection].upsert.forEach((row) => rows.set(row.id, row));
+    change[collection].delete.forEach((id) => rows.delete(id));
+  });
+  return [...rows.values()];
+}
+
+function isTemporaryApiFailure(error) {
+  return !error.statusCode || error.statusCode >= 500;
+}
+
+export async function readDB() {
+  const localDB = parseStoredDB(localStorage.getItem(KEY)) || clone(EMPTY_DB);
+  try {
+    await flushPendingPeople();
+    const response = await fetch("/api/people");
+    if (!response.ok) throw await responseError(response);
+    const remote = await response.json();
+    const pending = readPendingPeople();
+    const data = {
+      ...localDB,
+      people: mergeRows(localDB.people, remote.people, pending, "people"),
+      households: mergeRows(localDB.households, remote.households, pending, "households"),
+      queued: pending.length,
+    };
+    localStorage.setItem(KEY, JSON.stringify(data));
+    lastReadDB = clone(data);
+    return data;
+  } catch (error) {
+    if (!isTemporaryApiFailure(error)) throw error;
+    console.warn("Using the local beneficiary cache; MySQL sync will retry when available.", error.message);
+    lastReadDB = clone(localDB);
+    return localDB;
+  }
+}
+
 export async function writeDB(db) {
-  // TODO(API): Replace localStorage with a MySQL API write.
-  const previous = parseStoredDB(localStorage.getItem(KEY)) || {
-    users: [], people: [], households: [], batches: [], claims: [], desks: [],
-    reports: [], syncLog: [], barangays: [], notifications: [], lguDeliveries: [], auditLogs: [], queued: 0,
-  };
+  const previous = lastReadDB || parseStoredDB(localStorage.getItem(KEY)) || clone(EMPTY_DB);
   const next = { ...db, auditLogs: Array.isArray(db.auditLogs) ? [...db.auditLogs] : [] };
   next.auditLogs.unshift(...createAuditEntries(previous, next));
+
+  const changes = {
+    people: diffRows(previous.people, next.people),
+    households: diffRows(previous.households, next.households),
+  };
+  if (changes.people.upsert.length || changes.people.delete.length
+      || changes.households.upsert.length || changes.households.delete.length) {
+    try {
+      await flushPendingPeople();
+      await requestPeopleSync(changes);
+      next.queued = 0;
+    } catch (error) {
+      if (!isTemporaryApiFailure(error)) throw error;
+      const pending = readPendingPeople();
+      pending.push(changes);
+      localStorage.setItem(PENDING_PEOPLE_KEY, JSON.stringify(pending));
+      next.queued = pending.length;
+      console.warn("Beneficiary changes saved locally and queued for MySQL sync.", error.message);
+    }
+  }
+
   localStorage.setItem(KEY, JSON.stringify(next));
   Object.assign(db, next);
+  lastReadDB = clone(next);
   return db;
 }
 
